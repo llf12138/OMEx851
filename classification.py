@@ -1,13 +1,12 @@
-"""Reproduce the four OMEx850 molecular classification fields.
+"""Reproduce the four OMEx851 XYZ revision classification fields.
 
 Usage: python classify_molecules.py --input INPUT.csv --output OUTPUT.csv
 Input must contain a smiles column. The source file is never overwritten.
 """
 import argparse
 import csv
-import sys
 from pathlib import Path
-from rdkit import Chem, RDLogger, rdBase
+from rdkit import Chem, RDLogger
 from rdkit.Chem.rdchem import BondType
 
 RDLogger.DisableLog("rdApp.warning")
@@ -178,8 +177,19 @@ def classify(mol: Chem.Mol) -> tuple[dict[str, bool], dict[str, bool]]:
         carbon[i] and carbon[j] and aromatic_ring[i] and aromatic_ring[j]
         for i, j in fused
     )
-    motifs["naphthalene_core"] = aromatic_carbon_fused
-    motifs["acene"] = is_linear_acene(mol, atom_rings, fused) if aromatic_carbon_fused else False
+    six_carbon_aromatic = {
+        i for i, ring in enumerate(atom_rings)
+        if len(ring) == 6 and carbon[i] and aromatic_ring[i]
+    }
+    edges = [(i, j) for (i, j), shared in fused.items()
+             if len(shared) == 1 and i in six_carbon_aromatic and j in six_carbon_aromatic]
+    degree = {}
+    for i, j in edges:
+        degree[i] = degree.get(i, 0) + 1
+        degree[j] = degree.get(j, 0) + 1
+    two_ring_acene = any(degree[i] == degree[j] == 1 for i, j in edges)
+    motifs["naphthalene_core"] = bool(edges)
+    motifs["acene"] = two_ring_acene or is_linear_acene(mol, atom_rings, fused)
 
     has_heterocycle = any(not is_carbon for is_carbon in carbon)
     has_carbocycle = any(carbon)
@@ -279,15 +289,17 @@ def choose_primary(labels: str, priority: tuple[str, ...]) -> str:
     return labels.split(";", 1)[0]
 LABEL_COLUMNS = ("motif_labels", "motif_primary_label", "structure_labels", "structure_primary_label")
 
-def classify_smiles(smiles):
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        return ["invalid_smiles"] * 4
+def classify_labels(mol):
     motifs, structures = classify(mol)
     motif_labels = ";".join(name for name in MOTIF_NAMES if motifs[name]) or "none"
     structure_labels = ";".join(name for name in STRUCTURE_NAMES if structures[name]) or "none"
     return [motif_labels, choose_primary(motif_labels, MOTIF_PRIORITY),
             structure_labels, choose_primary(structure_labels, STRUCTURE_PRIORITY)]
+
+def classify_smiles(smiles):
+    mol = Chem.MolFromSmiles(smiles)
+    return classify_labels(mol) if mol is not None else ["invalid_smiles"] * 4
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -296,8 +308,6 @@ def main():
     args = parser.parse_args()
     if args.input.resolve() == args.output.resolve():
         raise ValueError("Input and output paths must differ.")
-    if rdBase.rdkitVersion != "2026.09.1":
-        print(f"Classification reference used RDKit 2026.09.1; current version: {rdBase.rdkitVersion}", file=sys.stderr)
     with args.input.open("r", encoding="utf-8-sig", newline="") as src:
         reader = csv.DictReader(src)
         if not reader.fieldnames or "smiles" not in reader.fieldnames:
